@@ -32,6 +32,7 @@ pub use client_hello::ClientHello;
 pub use client_key_exchange::{ClientKeyExchange, ClientPskKeys, ExchangeKeys};
 pub use digitally_signed::DigitallySigned;
 pub use extension::{Extension, ExtensionType};
+pub use extensions::ConnectionIdExtension;
 pub use extensions::ECPointFormatsExtension;
 pub use extensions::SignatureAlgorithmsExtension;
 pub use extensions::SupportedGroupsExtension;

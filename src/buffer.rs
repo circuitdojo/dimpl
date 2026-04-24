@@ -90,6 +90,11 @@ impl Buf {
         self.data.resize(len, value);
     }
 
+    /// Shorten the buffer to the specified length, dropping trailing bytes.
+    pub fn truncate(&mut self, len: usize) {
+        self.data.truncate(len);
+    }
+
     /// Convert the buffer into the underlying `Vec<u8>`.
     pub fn into_vec(self) -> Vec<u8> {
         self.data
