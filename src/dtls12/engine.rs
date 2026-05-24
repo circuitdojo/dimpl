@@ -146,8 +146,10 @@ pub struct Engine {
 /// after the peer's ChangeCipherSpec).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CidState {
-    /// CID extension was not negotiated (either side declined).
+    /// CID negotiation has not completed yet (before `ServerHello` / `ClientHello`).
     None,
+    /// Handshake negotiation completed without CID (peer declined or neither offered).
+    Declined,
     /// CID extension was negotiated. Either direction may still be on legacy
     /// framing if its negotiated CID is zero-length.
     Negotiated {
@@ -173,7 +175,7 @@ impl CidState {
     fn inbound(&self) -> Option<&[u8]> {
         match self {
             CidState::Negotiated { inbound, .. } => Some(inbound),
-            CidState::None => None,
+            CidState::None | CidState::Declined => None,
         }
     }
 
@@ -355,6 +357,11 @@ impl Engine {
             inbound_armed: false,
             outbound_armed: true,
         };
+    }
+
+    /// Mark that the handshake resolved without negotiating CID.
+    pub fn set_cid_declined(&mut self) {
+        self.cid = CidState::Declined;
     }
 
     /// Arm the inbound direction. No-op if CID was not negotiated. If the
@@ -730,16 +737,21 @@ impl Engine {
     }
 
     pub fn flight_stop_resend_timers(&mut self) {
+        self.flight_stop_resend_timers_with_confirmation(self.is_client);
+    }
+
+    pub fn flight_stop_resend_timers_with_confirmation(&mut self, peer_confirmed: bool) {
         debug!("Stop connect and flight timeouts");
         self.timers.stop();
 
-        // The client stops its resend timer only once it has received the
-        // server's final flight, which proves the server received the client's
-        // final flight — so the peer is confirmed. The server, by contrast,
-        // stops its timer right after sending flight 6, before the client has
-        // confirmed anything, so it must NOT confirm here (it relies on later
-        // authenticated application data instead).
-        if self.is_client {
+        // Whoever receives the handshake's final flight knows the peer received
+        // the preceding flight, so the peer is confirmed (full handshake:
+        // client receives server Flight 6; abbreviated handshake: server
+        // receives client Flight 5). Whoever sends the final flight stops
+        // periodic timers right after sending, before the peer has confirmed
+        // receipt, so it must NOT confirm here (relying on duplicate-triggered
+        // resends until later authenticated application data arrives).
+        if peer_confirmed {
             self.peer_handshake_confirmed = true;
             self.flight_dupe_timeout = Timeout::Disabled;
         }
@@ -1746,7 +1758,22 @@ impl RecordHandler for Engine {
         // us are expected to use `tls12_cid` framing (inbound negotiated
         // with non-zero length). Zero-length inbound stays on legacy
         // framing per RFC 9146 §3 and is reported as `None` here.
-        self.cid.inbound_framing()
+        //
+        // Before the client has processed `ServerHello` (`CidState::None` while
+        // `!self.peer_encryption_enabled`), a 1-RTT abbreviated `ServerHello`
+        // flight coalesces `[ServerHello, CCS, Tls12Cid Finished]` into one
+        // datagram. Framing that trailing `Tls12Cid` record with the non-empty
+        // CID we offered in `ClientHello` lets it stage until `ServerHello` +
+        // `CCS` arm inbound CID; if the server did not negotiate CID,
+        // `ServerHello` sets `CidState::Declined` and `enable_peer_encryption`
+        // (or `discard_undecryptable`) drops the staged record.
+        if let Some(cid) = self.cid.inbound_framing() {
+            return Some(cid);
+        }
+        if self.is_client && matches!(self.cid, CidState::None) && !self.peer_encryption_enabled {
+            return self.config.connection_id().filter(|c| !c.is_empty());
+        }
+        None
     }
 
     fn inbound_cid_active(&self) -> Option<&[u8]> {

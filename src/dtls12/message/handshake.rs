@@ -315,8 +315,9 @@ impl Handshake {
             self.header.msg_type,
             MessageType::ClientHello |        // flight 1 and 3
             MessageType::HelloVerifyRequest | // flight 2
-            MessageType::ServerHelloDone |    // flight 4
-            MessageType::ClientKeyExchange // flight 5
+            MessageType::ServerHelloDone |    // flight 4 (full)
+            MessageType::ClientKeyExchange |  // flight 5 (full)
+            MessageType::Finished // flight 4 (abbreviated, authenticated epoch 1)
         );
 
         qualifies.then_some(self.header.message_seq)

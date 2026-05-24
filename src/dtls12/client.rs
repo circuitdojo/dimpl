@@ -18,19 +18,24 @@ use std::time::Instant;
 use arrayvec::ArrayVec;
 use subtle::ConstantTimeEq;
 
+use std::sync::Arc;
+
 use crate::auto::HybridClientHello;
 use crate::buffer::{Buf, ToBuf};
 use crate::crypto::SrtpProfile;
 use crate::dtls12::Server;
 use crate::dtls12::context::AuthMode;
 use crate::dtls12::engine::Engine;
+use crate::dtls12::message::SignatureAndHashAlgorithm;
 use crate::dtls12::message::{Body, CipherSuiteVec, ClientHello, ClientKeyExchange};
 use crate::dtls12::message::{ClientPskKeys, ServerKeyExchangeParams};
 use crate::dtls12::message::{CompressionMethod, ContentType, Cookie};
 use crate::dtls12::message::{ConnectionIdExtension, Random, SessionId};
 use crate::dtls12::message::{DigitallySigned, Dtls12CipherSuite};
 use crate::dtls12::message::{ExtensionType, KeyExchangeAlgorithm, MessageType, ProtocolVersion};
-use crate::dtls12::message::SignatureAndHashAlgorithm;
+use crate::session::{
+    MasterSecret, StoredSession, compute_psk_session_tag, verify_stored_psk_session,
+};
 use crate::timer::HandshakeTimers;
 use crate::{Config, DtlsCertificate, Error, InternalError, KeyingMaterial, Output};
 
@@ -105,11 +110,34 @@ impl Client {
         let extension_data = engine.pop_buffer();
         let defragment_buffer = engine.pop_buffer();
 
+        // Pre-populate session_id from config so it is included in the
+        // ClientHello (abbreviated handshake attempt). If the local session
+        // store has a cached PSK entry whose identity or PSK no longer matches
+        // the current config, suppress offering it so the client cleanly
+        // performs a full handshake with its updated credentials.
+        let offered_session_id = engine
+            .config()
+            .offered_session_id()
+            .filter(|id| {
+                let Some(store) = engine.config().session_store() else {
+                    return true;
+                };
+                let Some(session) = store.lookup(id) else {
+                    return true;
+                };
+                if session.cipher_suite.is_psk() {
+                    verify_stored_psk_session(engine.config(), id, &session, true)
+                } else {
+                    true
+                }
+            })
+            .and_then(|id| SessionId::try_new(id).ok());
+
         Client {
             state: State::SendClientHello,
             engine,
             random: None,
-            session_id: None,
+            session_id: offered_session_id,
             cookie: None,
             hybrid: None,
             extension_data,
@@ -217,6 +245,13 @@ impl Client {
         self.state == State::Closed
             && self.local_events.is_empty()
             && !self.engine.has_pending_close_output()
+    }
+
+    /// Return the `session_id` negotiated during the last handshake.
+    ///
+    /// Non-empty after any successful full or abbreviated handshake.
+    pub fn session_id(&self) -> Option<&[u8]> {
+        self.session_id.as_deref().filter(|id| !id.is_empty())
     }
 
     pub fn handle_packet(&mut self, packet: &[u8]) -> Result<(), Error> {
@@ -347,6 +382,11 @@ enum State {
     AwaitChangeCipherSpec,
     AwaitNewSessionTicket,
     AwaitFinished,
+    // Abbreviated (session resumption) path — RFC 5246 §7.3
+    AwaitAbbreviatedChangeCipherSpec,
+    AwaitAbbreviatedFinished,
+    SendAbbreviatedChangeCipherSpec,
+    SendAbbreviatedFinished,
     AwaitApplicationData,
     Closed,
 }
@@ -369,6 +409,10 @@ impl State {
             State::AwaitChangeCipherSpec => "AwaitChangeCipherSpec",
             State::AwaitNewSessionTicket => "AwaitNewSessionTicket",
             State::AwaitFinished => "AwaitFinished",
+            State::AwaitAbbreviatedChangeCipherSpec => "AwaitAbbreviatedChangeCipherSpec",
+            State::AwaitAbbreviatedFinished => "AwaitAbbreviatedFinished",
+            State::SendAbbreviatedChangeCipherSpec => "SendAbbreviatedChangeCipherSpec",
+            State::SendAbbreviatedFinished => "SendAbbreviatedFinished",
             State::AwaitApplicationData => "AwaitApplicationData",
             State::Closed => "Closed",
         }
@@ -391,6 +435,14 @@ impl State {
             State::AwaitChangeCipherSpec => self.await_change_cipher_spec(client),
             State::AwaitNewSessionTicket => self.await_new_session_ticket(client),
             State::AwaitFinished => self.await_finished(client),
+            State::AwaitAbbreviatedChangeCipherSpec => {
+                self.await_abbreviated_change_cipher_spec(client)
+            }
+            State::AwaitAbbreviatedFinished => self.await_abbreviated_finished(client),
+            State::SendAbbreviatedChangeCipherSpec => {
+                self.send_abbreviated_change_cipher_spec(client)
+            }
+            State::SendAbbreviatedFinished => self.send_abbreviated_finished(client),
             State::AwaitApplicationData => self.await_application_data(client),
             State::Closed => Ok(self),
         }
@@ -562,6 +614,10 @@ impl State {
 
         // Note: we keep offered suites local; we don't enforce echo here
         client.engine.set_cipher_suite(cs);
+        // Capture the session_id that WE actually sent in ClientHello before
+        // overwriting with the server-echoed value (important for auto-sense
+        // `HybridClientHello` probes, which send an empty session_id).
+        let originally_offered_id = client.session_id;
         client.session_id = Some(server_hello.session_id);
         client.server_random = Some(server_hello.random);
 
@@ -637,7 +693,51 @@ impl State {
         if let (Some(peer_cid), Some(our_cid)) = (client.peer_cid.clone(), our_cid) {
             client.engine.set_cid_negotiated(our_cid, peer_cid);
             debug!("Connection ID negotiated");
+        } else {
+            client.engine.set_cid_declined();
         }
+
+        // ── Abbreviated handshake detection ───────────────────────────────
+        // Take the abbreviated path only when:
+        //   1. We offered a non-empty session_id in the ClientHello, AND
+        //   2. The server echoed the exact same ID back (confirming acceptance), AND
+        //   3. Our session store has a matching entry with a compatible cipher suite.
+        if let Some(offered_id) = originally_offered_id
+            && server_hello.session_id == offered_id
+            && !offered_id.is_empty()
+            && let Some(store) = client.engine.config().session_store()
+            && let Some(session) = store.lookup(&offered_id)
+            && session.cipher_suite == cs
+        {
+            debug!(
+                "Session resumption: server echoed session_id {:02x?}; taking abbreviated path",
+                &*offered_id
+            );
+            if cs.is_psk() {
+                if !verify_stored_psk_session(client.engine.config(), &offered_id, &session, true) {
+                    return Err(Error::PskError(crate::PskError::ResolverReturnedNoKey).into());
+                }
+            } else {
+                let Some(ref cert) = session.server_certificate else {
+                    return Err(Error::CertificateError(
+                        crate::CertificateError::NoServerCertificateReceived,
+                    )
+                    .into());
+                };
+                client.server_certificates.clear();
+                client.server_certificates.push(cert.as_slice().to_buf());
+            }
+            // Restore master secret and derive fresh traffic
+            // keys from the stored master + new randoms.
+            // Keys must be ready before the server's Finished
+            // arrives (it's sent encrypted after server CCS).
+            if let Err(e) = derive_abbreviated_keys(client, cs, &session) {
+                return Err(e.into());
+            }
+            // client.session_id already set to server_hello.session_id above.
+            return Ok(Self::AwaitAbbreviatedChangeCipherSpec);
+        }
+        // ──────────────────────────────────────────────────────────────────
 
         // PSK suites skip Certificate; go directly to ServerKeyExchange
         if cs.is_psk() {
@@ -1260,44 +1360,215 @@ impl State {
                 .push_back(LocalEvent::ConnectionId(cid.to_vec()));
         }
 
-        // Extract and emit SRTP keying material if we have a negotiated profile
-        if let Some(profile) = client.negotiated_srtp_profile {
-            let suite_hash = client.engine.cipher_suite().unwrap().hash_algorithm();
-
-            let mut out = client.engine.pop_buffer();
-            let mut scratch = client.engine.pop_buffer();
-            if let Ok(keying_material) = client
-                .engine
-                .crypto_context()
-                .extract_srtp_keying_material(profile, suite_hash, &mut out, &mut scratch)
-            {
-                client.engine.push_buffer(out);
-                client.engine.push_buffer(scratch);
-                // Emit the keying material event with the negotiated profile
-                debug!(
-                    "SRTP keying material extracted ({} bytes) for profile: {:?}",
-                    keying_material.len(),
-                    profile
-                );
-                // expect should be correct here since we negotiated the profile
-                let profile = client
-                    .negotiated_srtp_profile
-                    .expect("SRTP profile should be negotiated");
-                client
-                    .local_events
-                    .push_back(LocalEvent::KeyingMaterial(keying_material, profile));
-            } else {
-                client.engine.push_buffer(out);
-                client.engine.push_buffer(scratch);
-            }
-        }
+        emit_srtp_keying_material(
+            &mut client.engine,
+            &mut client.local_events,
+            client.negotiated_srtp_profile,
+        );
 
         client.engine.release_application_data();
+
+        // Save the session so the caller can offer it on reconnect.
+        if let Some(store) = client.engine.config().session_store()
+            && let (Some(id), Some(ms_bytes)) = (
+                client.session_id.as_ref().filter(|id| !id.is_empty()),
+                client.engine.crypto_context().master_secret_bytes(),
+            )
+        {
+            let suite = client
+                .engine
+                .cipher_suite()
+                .expect("cipher suite must be set after a completed handshake");
+            let psk_identity = if suite.is_psk() {
+                client.engine.config().psk_identity().map(<[u8]>::to_vec)
+            } else {
+                None
+            };
+            let hmac_provider = client.engine.config().crypto_provider().hmac_provider;
+            let psk_tag = match (&psk_identity, client.engine.crypto_context().psk_bytes()) {
+                (Some(ident), Some(psk)) => compute_psk_session_tag(hmac_provider, psk, id, ident),
+                _ => None,
+            };
+            let server_certificate = client
+                .server_certificates
+                .first()
+                .map(|c| c.as_ref().to_vec());
+            let client_certificate = if client.certificate_verify {
+                client
+                    .engine
+                    .crypto_context()
+                    .local_certificate()
+                    .map(<[u8]>::to_vec)
+            } else {
+                None
+            };
+            match MasterSecret::new(ms_bytes) {
+                Ok(master_secret) => {
+                    let entry = Arc::new(StoredSession {
+                        master_secret,
+                        cipher_suite: suite,
+                        psk_identity,
+                        psk_tag,
+                        server_certificate,
+                        client_certificate,
+                    });
+                    store.store(id, entry);
+                    debug!("Session stored (id={:02x?})", &**id);
+                }
+                Err(e) => {
+                    warn!("Failed to create MasterSecret for session store: {}", e);
+                }
+            }
+        }
 
         debug!("Handshake complete; ready for application data");
 
         Ok(Self::AwaitApplicationData)
     }
+
+    // ── Abbreviated handshake handlers (RFC 5246 §7.3) ────────────────────
+
+    fn await_abbreviated_change_cipher_spec(
+        self,
+        client: &mut Client,
+    ) -> Result<Self, InternalError> {
+        trace!("Abbreviated handshake: waiting for server ChangeCipherSpec");
+
+        let maybe = client.engine.next_record(ContentType::ChangeCipherSpec);
+
+        let Some(_) = maybe else {
+            return Ok(self);
+        };
+
+        client.engine.drop_pending_ccs();
+
+        // Arm server→client decryption so the server's Finished (epoch 1) can
+        // be parsed. Keys were derived in await_server_hello when the session
+        // match was detected.
+        trace!("Abbreviated: received server CCS; enabling peer encryption");
+        client.engine.enable_peer_encryption()?;
+
+        Ok(Self::AwaitAbbreviatedFinished)
+    }
+
+    fn await_abbreviated_finished(self, client: &mut Client) -> Result<Self, InternalError> {
+        trace!("Abbreviated handshake: waiting for server Finished");
+
+        // Compute expected verify_data before consuming the message.
+        let expected = client.engine.generate_verify_data(false /* server */)?;
+
+        let maybe = client
+            .engine
+            .next_handshake(MessageType::Finished, &mut client.defragment_buffer)?;
+
+        if maybe.is_none() {
+            return Ok(self);
+        }
+
+        let verify_data_range = if let Some(ref handshake) = maybe {
+            if let Body::Finished(finished) = &handshake.body {
+                finished.verify_data_range.clone()
+            } else {
+                panic!("Finished message should have been parsed");
+            }
+        } else {
+            unreachable!()
+        };
+        drop(maybe);
+
+        let verify_data = &client.defragment_buffer[verify_data_range];
+        let is_eq: bool = verify_data.ct_eq(expected.as_slice()).into();
+        if !is_eq {
+            return Err(Error::SecurityError(
+                crate::SecurityError::ServerFinishedVerificationFailed,
+            )
+            .into());
+        }
+
+        // No records from the handshake epochs may survive into application data.
+        let unexpected_record = client
+            .engine
+            .pending_records()
+            .find(|record| record.record().sequence.epoch != 1);
+        if let Some(record) = unexpected_record {
+            debug!(
+                "Unexpected epoch at abbreviated handshake completion: record={:?}, handshake={:?}",
+                record.record(),
+                record.first_handshake().map(|handshake| &handshake.header),
+            );
+            return Err(
+                Error::UnexpectedMessage(crate::UnexpectedMessageError::UnexpectedEpoch).into(),
+            );
+        }
+
+        trace!("Server Finished (abbreviated) verified successfully");
+
+        Ok(Self::SendAbbreviatedChangeCipherSpec)
+    }
+
+    fn send_abbreviated_change_cipher_spec(
+        self,
+        client: &mut Client,
+    ) -> Result<Self, InternalError> {
+        trace!("Abbreviated handshake: sending client ChangeCipherSpec");
+
+        // Clear the saved ClientHello flight and start the client's final
+        // abbreviated flight (CCS + Finished).
+        client.engine.flight_begin(5);
+
+        // Note: keys already derived in await_server_hello; no derive_keys() call here.
+        client
+            .engine
+            .create_record(ContentType::ChangeCipherSpec, 0, true, |body| {
+                body.push(1);
+            })?;
+
+        Ok(Self::SendAbbreviatedFinished)
+    }
+
+    fn send_abbreviated_finished(self, client: &mut Client) -> Result<Self, InternalError> {
+        trace!("Abbreviated handshake: sending client Finished");
+
+        client
+            .engine
+            .create_handshake(MessageType::Finished, |body, engine| {
+                let verify_data = engine.generate_verify_data(true /* client */)?;
+                body.extend_from_slice(&verify_data);
+                Ok(())
+            })?;
+
+        // Final flight sent in abbreviated mode: stop periodic timers, but keep
+        // `peer_handshake_confirmed = false` until authenticated server app data
+        // arrives so a retransmitted server Finished triggers a final-flight resend.
+        client
+            .engine
+            .flight_stop_resend_timers_with_confirmation(false);
+
+        // Handshake complete
+        debug!("Abbreviated handshake complete; ready for application data");
+        if !client.server_certificates.is_empty() {
+            client.local_events.push_back(LocalEvent::PeerCert);
+        }
+        client.local_events.push_back(LocalEvent::Connected);
+
+        if let Some(cid) = client.engine.inbound_cid() {
+            client
+                .local_events
+                .push_back(LocalEvent::ConnectionId(cid.to_vec()));
+        }
+
+        emit_srtp_keying_material(
+            &mut client.engine,
+            &mut client.local_events,
+            client.negotiated_srtp_profile,
+        );
+
+        client.engine.release_application_data();
+
+        Ok(Self::AwaitApplicationData)
+    }
+
+    // ── End of abbreviated handshake handlers ─────────────────────────────
 
     fn await_application_data(self, client: &mut Client) -> Result<Self, InternalError> {
         if client.engine.close_notify_received() {
@@ -1328,6 +1599,95 @@ impl State {
         }
 
         Ok(self)
+    }
+}
+
+/// Restore the cached master secret and re-derive traffic keys for an
+/// abbreviated (session resumption) handshake.
+///
+/// Called from `await_server_hello` when the server echoes the offered
+/// `session_id`. Must be called before `enable_peer_encryption` so the
+/// server→client cipher is ready to decrypt the server's Finished message.
+fn derive_abbreviated_keys(
+    client: &mut Client,
+    cipher_suite: Dtls12CipherSuite,
+    session: &StoredSession,
+) -> Result<(), Error> {
+    let Some(server_random) = &client.server_random else {
+        return Err(Error::InvalidState(
+            crate::InvalidStateError::NoServerRandom,
+        ));
+    };
+
+    let mut client_random_buf = Buf::new();
+    let mut server_random_buf = Buf::new();
+    // unwrap: is ok because we set the random in handle_timeout / lazily
+    client.random.unwrap().serialize(&mut client_random_buf);
+    server_random.serialize(&mut server_random_buf);
+
+    let mut out = client.engine.pop_buffer();
+    let mut scratch = client.engine.pop_buffer();
+
+    client
+        .engine
+        .crypto_context_mut()
+        .restore_master_secret(session.master_secret.as_bytes())
+        .map_err(Error::CryptoError)?;
+
+    client
+        .engine
+        .crypto_context_mut()
+        .derive_keys(
+            cipher_suite,
+            &client_random_buf,
+            &server_random_buf,
+            &mut out,
+            &mut scratch,
+        )
+        .map_err(Error::CryptoError)?;
+
+    client.engine.push_buffer(out);
+    client.engine.push_buffer(scratch);
+
+    Ok(())
+}
+
+/// Extract SRTP keying material and push a `KeyingMaterial` local event if a
+/// profile was negotiated.
+///
+/// Shared by the full-handshake path (`await_finished` / `send_finished`) and
+/// the abbreviated-handshake path (`send_abbreviated_finished`) on both the
+/// client and server sides.  `server.rs` imports this as
+/// `use crate::dtls12::client::emit_srtp_keying_material`.
+pub(super) fn emit_srtp_keying_material(
+    engine: &mut Engine,
+    local_events: &mut VecDeque<LocalEvent>,
+    negotiated_srtp_profile: Option<SrtpProfile>,
+) {
+    let Some(profile) = negotiated_srtp_profile else {
+        return;
+    };
+    // unwrap: cipher suite must be set by the time we reach handshake completion.
+    let suite_hash = engine.cipher_suite().unwrap().hash_algorithm();
+    let mut out = engine.pop_buffer();
+    let mut scratch = engine.pop_buffer();
+    if let Ok(keying_material) = engine.crypto_context().extract_srtp_keying_material(
+        profile,
+        suite_hash,
+        &mut out,
+        &mut scratch,
+    ) {
+        engine.push_buffer(out);
+        engine.push_buffer(scratch);
+        debug!(
+            "SRTP keying material extracted ({} bytes) for profile: {:?}",
+            keying_material.len(),
+            profile
+        );
+        local_events.push_back(LocalEvent::KeyingMaterial(keying_material, profile));
+    } else {
+        engine.push_buffer(out);
+        engine.push_buffer(scratch);
     }
 }
 
