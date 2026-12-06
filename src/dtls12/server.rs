@@ -64,6 +64,10 @@ pub struct Server {
     /// Cookie secret for HMAC, generated per-server instance
     cookie_secret: [u8; 32],
 
+    /// True when the initial ClientHello cookie was already verified at the
+    /// listener layer via `verify_dtls12_cookie`.
+    cookie_verified: bool,
+
     /// Storage for extension data
     extension_data: Buf,
 
@@ -169,10 +173,43 @@ impl Server {
         Self::new_with_engine(engine, now)
     }
 
+    /// Create a new DTLS server after listener-level cookie verification.
+    pub fn new_cookie_verified(
+        config: Arc<Config>,
+        certificate: crate::DtlsCertificate,
+        verified: super::VerifiedClientHello,
+        now: Instant,
+    ) -> Server {
+        let mut server = Self::new(config, certificate, now);
+        server.apply_verified_cookie(verified);
+        server
+    }
+
     /// Create a new PSK-only DTLS server (no certificate).
     pub fn new_psk(config: Arc<Config>, now: Instant) -> Server {
         let engine = Engine::new(config, AuthMode::Psk);
         Self::new_with_engine(engine, now)
+    }
+
+    /// Create a new PSK-only DTLS server after listener-level cookie verification.
+    pub fn new_psk_cookie_verified(
+        config: Arc<Config>,
+        verified: super::VerifiedClientHello,
+        now: Instant,
+    ) -> Server {
+        let mut server = Self::new_psk(config, now);
+        server.apply_verified_cookie(verified);
+        server
+    }
+
+    fn apply_verified_cookie(&mut self, verified: super::VerifiedClientHello) {
+        self.cookie_verified = true;
+        self.engine
+            .set_peer_handshake_seq_no(verified.message_seq());
+        self.engine
+            .set_next_handshake_seq_no(verified.message_seq());
+        self.engine
+            .set_epoch_0_sequence(verified.record_seq().max(u64::from(verified.message_seq())));
     }
 
     pub(crate) fn new_with_engine(mut engine: Engine, now: Instant) -> Server {
@@ -186,6 +223,7 @@ impl Server {
             random: None,
             session_id: None,
             cookie_secret,
+            cookie_verified: false,
             extension_data: Buf::new(),
             negotiated_srtp_profile: None,
             peer_cid: None,
@@ -227,6 +265,10 @@ impl Server {
             self.engine.inbound_cid().is_none(),
             "Dtls::set_active role flip after CID negotiation is unsupported; \
              CID labels are tied to the original role. Use a fresh Dtls instance."
+        );
+        debug_assert!(
+            !self.cookie_verified,
+            "Dtls::set_active role flip on a cookie-verified server instance is unsupported"
         );
         Client::new_with_engine(self.engine, self.last_now)
     }
@@ -448,7 +490,7 @@ impl State {
         let client_random = ch.random;
         let offered_cid = extract_offered_cid(&ch, &server.defragment_buffer);
         let hmac_provider = server.engine.config().crypto_provider().hmac_provider;
-        let need_cookie = server.engine.config().use_server_cookie();
+        let need_cookie = !server.cookie_verified && server.engine.config().use_server_cookie();
         let cookie_valid = !need_cookie
             || verify_cookie(
                 hmac_provider,

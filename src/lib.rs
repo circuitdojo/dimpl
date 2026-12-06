@@ -236,6 +236,9 @@ mod dtls12;
 mod dtls13;
 
 use dtls12::{Client as Client12, Server as Server12};
+pub use dtls12::{
+    CookieStatus, DTLS12_HELLO_VERIFY_REQUEST_LEN, VerifiedClientHello, verify_dtls12_cookie,
+};
 use dtls13::{Client as Client13, Server as Server13};
 
 use auto::ClientPending;
@@ -482,6 +485,26 @@ impl Dtls {
         Dtls { inner: Some(inner) }
     }
 
+    /// Create a new DTLS 1.2 server instance after [`verify_dtls12_cookie`]
+    /// has verified the peer's initial `ClientHello`.
+    ///
+    /// Feed the verified `ClientHello` datagram directly into
+    /// [`handle_packet`](Self::handle_packet) after construction.
+    pub fn new_12_cookie_verified(
+        config: Arc<Config>,
+        certificate: DtlsCertificate,
+        verified: VerifiedClientHello,
+        now: Instant,
+    ) -> Self {
+        let inner = Inner::Server12(Server12::new_cookie_verified(
+            config,
+            certificate,
+            verified,
+            now,
+        ));
+        Dtls { inner: Some(inner) }
+    }
+
     /// Create a new DTLS 1.2 PSK-only instance (no certificate).
     ///
     /// Call [`set_active(true)`](Self::set_active) to switch to client
@@ -499,6 +522,26 @@ impl Dtls {
              set one via ConfigBuilder::with_psk_client or with_psk_server"
         );
         let inner = Inner::Server12(Server12::new_psk(config, now));
+        Dtls { inner: Some(inner) }
+    }
+
+    /// Create a new DTLS 1.2 PSK-only server instance after
+    /// [`verify_dtls12_cookie`] has verified the peer's initial `ClientHello`.
+    ///
+    /// Feed the verified `ClientHello` datagram directly into
+    /// [`handle_packet`](Self::handle_packet) after construction. Panics if
+    /// `config` has no PSK configured.
+    pub fn new_12_psk_cookie_verified(
+        config: Arc<Config>,
+        verified: VerifiedClientHello,
+        now: Instant,
+    ) -> Self {
+        assert!(
+            config.psk().is_some(),
+            "Dtls::new_12_psk_cookie_verified requires a PSK configuration; \
+             set one via ConfigBuilder::with_psk_server"
+        );
+        let inner = Inner::Server12(Server12::new_psk_cookie_verified(config, verified, now));
         Dtls { inner: Some(inner) }
     }
 

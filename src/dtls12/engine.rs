@@ -284,12 +284,22 @@ impl Engine {
         self.is_client = is_client;
     }
 
+    /// Set the expected incoming handshake message sequence number.
+    pub fn set_peer_handshake_seq_no(&mut self, seq: u16) {
+        self.peer_handshake_seq_no = seq;
+    }
+
     /// Set the next outgoing handshake message sequence number.
     ///
     /// Used by `Client::new_from_hybrid` to account for the hybrid
     /// ClientHello (message_seq=0) that was already sent outside this engine.
     pub fn set_next_handshake_seq_no(&mut self, seq: u16) {
         self.next_handshake_seq_no = seq;
+    }
+
+    /// Set the epoch-0 outgoing record sequence number.
+    pub fn set_epoch_0_sequence(&mut self, seq: u64) {
+        self.sequence_epoch_0.sequence_number = seq;
     }
 
     /// Advance the epoch-0 record sequence number by one.
