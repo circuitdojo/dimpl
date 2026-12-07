@@ -696,8 +696,12 @@ impl State {
         let our_cid = negotiate_server_cid(server);
 
         let session_id = server.session_id.unwrap_or_else(SessionId::empty);
-        // unwrap: is ok because we set the random in handle_timeout
-        let random = server.random.unwrap();
+        // Initialize lazily when `handle_packet` reaches `SendServerHello` before
+        // the caller's first `handle_timeout` tick (e.g. `new_12_*_cookie_verified`
+        // or `use_server_cookie(false)`), matching `Client::send_client_hello`.
+        let random = *server
+            .random
+            .get_or_insert_with(|| Random::new_with_time(server.last_now, &mut server.engine.rng));
         let negotiated_srtp_profile = server.negotiated_srtp_profile;
         let extension_data = &mut server.extension_data;
 
@@ -898,8 +902,12 @@ impl State {
         let our_cid = negotiate_server_cid(server);
 
         let session_id = server.session_id.unwrap_or_else(SessionId::empty);
-        // unwrap: is ok because we set the random in handle_timeout
-        let random = server.random.unwrap();
+        // Initialize lazily when `handle_packet` reaches `SendServerHello` before
+        // the caller's first `handle_timeout` tick (e.g. `new_12_*_cookie_verified`
+        // or `use_server_cookie(false)`), matching `Client::send_client_hello`.
+        let random = *server
+            .random
+            .get_or_insert_with(|| Random::new_with_time(server.last_now, &mut server.engine.rng));
         let negotiated_srtp_profile = server.negotiated_srtp_profile;
         let extension_data = &mut server.extension_data;
 

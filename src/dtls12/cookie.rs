@@ -28,6 +28,14 @@ const COOKIE_DOMAIN_TAG: &[u8] = b"dimpl-dtls12-cookie-v1";
 /// trillions of sequence numbers for the handshake flights.
 const MAX_INITIAL_RECORD_SEQ: u64 = u32::MAX as u64;
 
+/// Maximum handshake `message_seq` accepted on an initial `ClientHello`.
+///
+/// Allows multiple `HelloVerifyRequest` round-trips (`RFC 6347 §4.2.1–4.2.2`)
+/// when a client's cookie becomes stale across a server restart, secret
+/// rotation, or carrier NAT rebind (`CH1(seq=0) -> HVR1 -> CH2(seq=1) -> HVR2 -> CH3(seq=2)`),
+/// while rejecting arbitrary mid-session handshake sequence numbers.
+const MAX_INITIAL_MESSAGE_SEQ: u16 = 16;
+
 /// Proof token returned by [`verify_dtls12_cookie`] when an incoming datagram
 /// carries a valid DTLS 1.2 `ClientHello` cookie.
 ///
@@ -42,7 +50,7 @@ pub struct VerifiedClientHello {
 }
 
 impl VerifiedClientHello {
-    /// Handshake `message_seq` carried by the verified `ClientHello` (`0` or `1`).
+    /// Handshake `message_seq` carried by the verified `ClientHello` (`0..=16`).
     pub const fn message_seq(&self) -> u16 {
         self.message_seq
     }
@@ -127,11 +135,11 @@ pub fn verify_dtls12_cookie(
     let frag_len =
         ((fragment[9] as u32) << 16) | ((fragment[10] as u32) << 8) | fragment[11] as u32;
 
-    // Require an unfragmented initial ClientHello (message_seq 0, or 1 after HVR).
+    // Require an unfragmented initial ClientHello within the bounded HVR retry window.
     if frag_off != 0
         || frag_len != length
         || 12usize.saturating_add(length as usize) != fragment.len()
-        || message_seq > 1
+        || message_seq > MAX_INITIAL_MESSAGE_SEQ
     {
         return CookieStatus::Discard;
     }
@@ -372,10 +380,10 @@ mod tests {
         assert_eq!(verified.message_seq(), 1);
         assert_eq!(verified.record_seq(), 1);
 
-        // Now allocate the real Dtls server and drive the handshake + app data to completion!
+        // Now allocate the real Dtls server and feed CH2 DIRECTLY into handle_packet
+        // without calling handle_timeout first (matching the documented API contract).
         let server_cfg = server_psk_config(Some(vec![0x5E, 0x77, 0x01, 0x02]));
         let mut server = Dtls::new_12_psk_cookie_verified(server_cfg, verified, now);
-        server.handle_timeout(now).unwrap();
         server.handle_packet(&ch2).unwrap();
 
         let mut client_connected = false;
@@ -541,5 +549,71 @@ mod tests {
             verify_dtls12_cookie(&ch2, peer_ctx, &secrets, &listener_cfg, &mut hvr_buf),
             CookieStatus::SendHelloVerifyRequest(DTLS12_HELLO_VERIFY_REQUEST_LEN)
         ));
+    }
+
+    #[test]
+    fn multi_hvr_across_stale_secret_accepts_ch3_at_message_seq_2() {
+        let now = Instant::now();
+        let listener_cfg = server_psk_config(None);
+        let old_secrets = [[0x10; 32]];
+        let new_secrets = [[0x20; 32]];
+        let peer_ctx = b"192.0.2.55:56840";
+
+        let mut client = Dtls::new_12_psk(client_psk_config(None), now);
+        client.set_active(true);
+        let (ch1, _) = poll_packet_and_deadline(&mut client, now);
+
+        // 1. CH1(seq=0) gets HVR1 signed with old_secrets.
+        let mut hvr1 = [0u8; 128];
+        let CookieStatus::SendHelloVerifyRequest(hvr1_len) =
+            verify_dtls12_cookie(&ch1, peer_ctx, &old_secrets, &listener_cfg, &mut hvr1)
+        else {
+            panic!("expected HVR1");
+        };
+        client.handle_packet(&hvr1[..hvr1_len]).unwrap();
+        let mut buf = vec![0u8; 2048];
+        let ch2 = match client.poll_output(&mut buf) {
+            Output::Packet(p) => p.to_vec(),
+            other => panic!("expected CH2, got {other:?}"),
+        };
+
+        // 2. Server restarted / rotated out old_secrets before CH2(seq=1) arrived -> HVR2(seq=1).
+        let mut hvr2 = [0u8; 128];
+        let CookieStatus::SendHelloVerifyRequest(hvr2_len) =
+            verify_dtls12_cookie(&ch2, peer_ctx, &new_secrets, &listener_cfg, &mut hvr2)
+        else {
+            panic!("expected HVR2");
+        };
+        assert_eq!(hvr2_len, DTLS12_HELLO_VERIFY_REQUEST_LEN);
+        assert_eq!(u16::from_be_bytes([hvr2[17], hvr2[18]]), 1);
+
+        // 3. Standards-compliant client (e.g. mbedTLS/OpenSSL) sends CH3(message_seq=2, record_seq=2)
+        //    carrying the new cookie from HVR2[28..60]. Construct CH3 from CH2 by updating record_seq,
+        //    handshake message_seq, and the 32-byte cookie in place.
+        let mut ch3 = ch2.clone();
+        ch3[10] = 2; // epoch-0 record_seq = 2
+        ch3[17..19].copy_from_slice(&2u16.to_be_bytes()); // handshake message_seq = 2
+        // Cookie in ClientHello starts at: 13 (rec) + 12 (hs) + 2 (ver) + 32 (rand) + 1 (sid_len=0) + 1 (cookie_len=32) = 61
+        assert_eq!(ch3[60], 32);
+        ch3[61..93].copy_from_slice(&hvr2[28..60]);
+
+        let CookieStatus::Verified(verified) =
+            verify_dtls12_cookie(&ch3, peer_ctx, &new_secrets, &listener_cfg, &mut hvr1)
+        else {
+            panic!("CH3(message_seq=2) with valid refreshed cookie must verify");
+        };
+        assert_eq!(verified.message_seq(), 2);
+        assert_eq!(verified.record_seq(), 2);
+
+        // Server constructed from `verified` emits ServerHello with message_seq = 2!
+        let mut server = Dtls::new_12_psk_cookie_verified(server_psk_config(None), verified, now);
+        server.handle_packet(&ch3).unwrap();
+        let sh_pkt = match server.poll_output(&mut buf) {
+            Output::Packet(p) => p.to_vec(),
+            other => panic!("expected ServerHello flight, got {other:?}"),
+        };
+        // First handshake in Flight 4 is ServerHello (msg_type = 2) with message_seq = 2!
+        assert_eq!(sh_pkt[13], 2);
+        assert_eq!(u16::from_be_bytes([sh_pkt[17], sh_pkt[18]]), 2);
     }
 }
