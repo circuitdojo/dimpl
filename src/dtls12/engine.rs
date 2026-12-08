@@ -281,8 +281,23 @@ impl Engine {
         self.timers.set_handshake_deadline(deadline);
     }
 
+    /// Set the expected incoming handshake message sequence number.
+    pub fn set_peer_handshake_seq_no(&mut self, seq: u16) {
+        self.peer_handshake_seq_no = seq;
+    }
+
+    /// Set the next outgoing handshake message sequence number.
+    pub fn set_next_handshake_seq_no(&mut self, seq: u16) {
+        self.next_handshake_seq_no = seq;
+    }
+
     pub fn start_handshake(&mut self, now: Instant) {
         self.timers.start_handshake(now);
+    }
+
+    /// Set the epoch-0 outgoing record sequence number.
+    pub fn set_epoch_0_sequence(&mut self, seq: u64) {
+        self.sequence_epoch_0.sequence_number = seq;
     }
 
     /// Restore an already emitted hybrid ClientHello and its outstanding timers.
